@@ -217,13 +217,22 @@ function orderPalette(counts) {
 }
 
 // ---------------------------------------------------------------- filtering
-// Filter every row adaptively: for each row try None/Sub/Up/Average/Paeth and
-// keep the filter whose signed filtered bytes have the smallest absolute sum
-// (the libpng-style cost). `raw` is the unfiltered pixel bytes of the target
-// representation, `bpp` its bytes per pixel.
-function filterRows(raw, width, height, bpp) {
+// Filter every row with all five PNG filters in a single pass, producing
+// the five fixed-filter streams (the same filter on every row) and one
+// adaptive stream (per row, the filter with the smallest sum of absolute
+// signed filtered bytes). Screenshots are flat, text-heavy images: on them
+// the sum-of-absolute-values cost model is a poor predictor of what zlib
+// will do with the bytes — a fixed None or a fixed Paeth often compresses
+// far better than the adaptive choice, and which one wins changes per
+// image. So instead of trusting the cost model, all six candidates are
+// produced and the smallest real deflate wins (see bestDeflate below).
+// One pass computes all five filters per row, so the extra candidates
+// cost extra output buffers but no extra reads of the image.
+function filterAll(raw, width, height, bpp) {
   const stride = width * bpp;
-  const out = Buffer.alloc(height * (stride + 1));
+  const fixed = [];
+  for (let f = 0; f < 5; f++) fixed.push(Buffer.alloc(height * (stride + 1)));
+  const adaptive = Buffer.alloc(height * (stride + 1));
   const prev = new Uint8Array(stride);
   const scratch = [];
   for (let f = 0; f < 5; f++) scratch.push(new Uint8Array(stride));
@@ -263,28 +272,37 @@ function filterRows(raw, width, height, bpp) {
         }
       }
       if (cost < bestCost) { bestCost = cost; best = f; }
+      fixed[f][y * (stride + 1)] = f;
+      fixed[f].set(s, y * (stride + 1) + 1);
     }
-    out[y * (stride + 1)] = best;
-    out.set(scratch[best], y * (stride + 1) + 1);
+    adaptive[y * (stride + 1)] = best;
+    adaptive.set(scratch[best], y * (stride + 1) + 1);
     prev.set(row);
   }
-  return out;
+  return { fixed, adaptive };
 }
 
 // ---------------------------------------------------------------- deflate
-// Deflate with zlib level 9, trying the default and the filtered strategies,
-// and keep the smaller stream. Deterministic for identical input and options.
-function bestDeflate(data) {
+// Deflate every candidate filtered stream at level 9 (the default
+// strategy) and keep the smallest; then try the filtered strategy on the
+// winner, which sometimes shaves a little more off flat, text-heavy data,
+// and keep the smaller of the two. The number of candidates is fixed
+// (five fixed filters plus the adaptive one), so the amount of work — and
+// therefore the output — does not depend on the clock or the machine.
+function bestDeflate(candidates) {
   let best = null;
-  for (const strategy of [Z.Z_DEFAULT_STRATEGY, Z.Z_FILTERED]) {
-    const d = deflateSync(data, { level: 9, memLevel: 9, strategy });
-    if (best === null || d.length < best.length) best = d;
+  let bestData = null;
+  for (const data of candidates) {
+    const d = deflateSync(data, { level: 9, memLevel: 9 });
+    if (best === null || d.length < best.length) { best = d; bestData = data; }
   }
+  const d2 = deflateSync(bestData, { level: 9, memLevel: 9, strategy: Z.Z_FILTERED });
+  if (d2.length < best.length) best = d2;
   return best;
 }
 
 // ---------------------------------------------------------------- encode
-function encodePng(width, height, colourType, filtered, plte, trns) {
+function encodePng(width, height, colourType, idat, plte, trns) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -296,9 +314,16 @@ function encodePng(width, height, colourType, filtered, plte, trns) {
   const parts = [PNG_SIG, chunk('IHDR', ihdr)];
   if (plte) parts.push(chunk('PLTE', plte));
   if (trns) parts.push(chunk('tRNS', trns));
-  parts.push(chunk('IDAT', bestDeflate(filtered)));
+  parts.push(chunk('IDAT', idat));
   parts.push(chunk('IEND', Buffer.alloc(0)));
   return Buffer.concat(parts);
+}
+
+// Filter a representation's raw bytes with every strategy, deflate the
+// smallest candidate, and encode the PNG.
+function encodeFiltered(width, height, colourType, raw, bpp, plte, trns) {
+  const { fixed, adaptive } = filterAll(raw, width, height, bpp);
+  return encodePng(width, height, colourType, bestDeflate([...fixed, adaptive]), plte, trns);
 }
 
 // Build the target representation's raw pixel bytes and encode the image.
@@ -306,6 +331,17 @@ function compress(img) {
   const { width, height, rgba } = img;
   const n = width * height;
   const { counts, isGrey, hasAlpha, nColours } = analyse(rgba);
+
+  // Greyscale without alpha is always at least as good as a palette for a
+  // grey image (same one byte per pixel, no PLTE chunk to carry), so it
+  // goes first. A grey image with alpha and few colours still prefers the
+  // palette (one byte per pixel plus a short tRNS) over grey+alpha (two
+  // bytes per pixel).
+  if (isGrey && !hasAlpha) {
+    const raw = Buffer.alloc(n);
+    for (let i = 0; i < n; i++) raw[i] = rgba[i * 4];
+    return encodeFiltered(width, height, 0, raw, 1, null, null);
+  }
 
   if (nColours <= 256) {
     // Palette (colour type 3).
@@ -329,21 +365,16 @@ function compress(img) {
       while (last > 0 && alpha[last] === 255) last--;
       trns = Buffer.from(alpha.subarray(0, last + 1));
     }
-    return encodePng(width, height, 3, filterRows(raw, width, height, 1), plte, trns);
+    return encodeFiltered(width, height, 3, raw, 1, plte, trns);
   }
 
   if (isGrey) {
-    if (!hasAlpha) {
-      const raw = Buffer.alloc(n);
-      for (let i = 0; i < n; i++) raw[i] = rgba[i * 4];
-      return encodePng(width, height, 0, filterRows(raw, width, height, 1), null, null);
-    }
     const raw = Buffer.alloc(n * 2);
     for (let i = 0; i < n; i++) {
       raw[i * 2] = rgba[i * 4];
       raw[i * 2 + 1] = rgba[i * 4 + 3];
     }
-    return encodePng(width, height, 4, filterRows(raw, width, height, 2), null, null);
+    return encodeFiltered(width, height, 4, raw, 2, null, null);
   }
 
   if (!hasAlpha) {
@@ -353,10 +384,10 @@ function compress(img) {
       raw[i * 3 + 1] = rgba[i * 4 + 1];
       raw[i * 3 + 2] = rgba[i * 4 + 2];
     }
-    return encodePng(width, height, 2, filterRows(raw, width, height, 3), null, null);
+    return encodeFiltered(width, height, 2, raw, 3, null, null);
   }
 
-  return encodePng(width, height, 6, filterRows(rgba, width, height, 4), null, null);
+  return encodeFiltered(width, height, 6, rgba, 4, null, null);
 }
 
 // ---------------------------------------------------------------- main
