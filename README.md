@@ -33,6 +33,11 @@ node main.ts            # reads /input/<id>/image.png, writes /output/<id>/image
 node main.ts <in> <out> # same, with explicit directories (local testing)
 ```
 
+In the grader the input and output directories are given by the
+`MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` environment variables (the
+container mounts them at `/input` and `/output`); those are read first and
+`/input` / `/output` are only the fallback.
+
 The work done depends only on the input pixels — never on the wall clock or
 the environment — so two runs on the same set produce byte-identical output.
 The whole set of 8 images takes about 5 seconds on one CPU.

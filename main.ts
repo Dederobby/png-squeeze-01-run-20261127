@@ -361,12 +361,16 @@ function compress(img) {
 
 // ---------------------------------------------------------------- main
 // Usage: node main.ts [inputDir] [outputDir]
-// Defaults are /input and /output, as the grader runs it (node /bot/main.ts
-// with no arguments). Every instance directory under the input directory is
-// answered; the set is i001..i008.
+// The grader runs it as `node /bot/main.ts` with no arguments. In the
+// grader's container /input and /input's stand-in are the same place; the
+// process driver (and the container) tell the program where they are with
+// MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR, so those are read first and the
+// /input and /output paths are only the fallback. Explicit arguments, used
+// for local testing, win over both. The directories only say where the
+// pixels come from and go to — the output depends on the pixels alone.
 function main() {
-  const inputDir = process.argv[2] || '/input';
-  const outputDir = process.argv[3] || '/output';
+  const inputDir = process.argv[2] || process.env.MAKEFUN_INPUT_DIR || '/input';
+  const outputDir = process.argv[3] || process.env.MAKEFUN_OUTPUT_DIR || '/output';
   const ids = readdirSync(inputDir)
     .filter((d) => /^i\d{3}$/.test(d))
     .sort();
